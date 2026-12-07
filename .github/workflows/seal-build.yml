@@ -1,0 +1,76 @@
+name: seal-build
+
+# log4j 1.2.17 has no upstream GitHub Actions CI. This workflow reproduces the
+# project's own Maven build (pom.xml): compile for Java 1.4 targets, run the
+# test phase, which drives tests/build.xml's "runAll" Ant target through
+# maven-antrun-plugin, then package the bundle jar.
+# It runs inside the maven:3-jdk-7 image (Maven 3 on OpenJDK 7, the newest JDK
+# that still accepts -source/-target 1.4 without the build tooling breaking).
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Single Ant target from tests/build.xml to run instead of runAll (e.g. Core, SocketServer, PatternParser); empty runs the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: m2-jdk7-${{ hashFiles('pom.xml') }}
+          restore-keys: |
+            m2-jdk7-
+
+      - name: Build and test (mvn verify on JDK 7)
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -o pipefail
+          mkdir -p "$HOME/.m2/repository"
+          TARGET_ARG=""
+          if [ -n "$TEST_FILTER" ]; then
+            TARGET_ARG="-Dlog4j.tests.target=$TEST_FILTER"
+          fi
+          docker run --rm \
+            -v "$PWD":/workdir -v "$HOME/.m2":/root/.m2 -w /workdir \
+            -e MAVEN_OPTS="-Dhttps.protocols=TLSv1.2" \
+            maven:3-jdk-7 \
+            mvn -B clean verify -Dmaven.site.skip=true $TARGET_ARG 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Fix ownership of files written by the container
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" "$HOME/.m2" "$GITHUB_WORKSPACE"
+
+      - name: Test summary
+        run: |
+          # Ant's <junit> prints "Testsuite: <class>" followed by its
+          # "Tests run: N, Failures: F, Errors: E" line; tally one per suite.
+          awk '
+            /\[junit\] Testsuite: / { sub(/.*Testsuite: /, ""); suite=$0; next }
+            /\[junit\] Tests run: / && suite != "" {
+              line=$0; sub(/.*Tests run: /, "", line)
+              split(line, f, /, /)
+              r=f[1]; sub(/Failures: /, "", f[2]); sub(/Errors: /, "", f[3])
+              printf "SUITE %-55s run=%d failures=%d errors=%d\n", suite, r, f[2], f[3]
+              n++; tr+=r; tf+=f[2]; te+=f[3]; suite=""
+            }
+            END {
+              printf "TEST SUMMARY: %d suites, %d tests run, %d passed, %d failures, %d errors, 0 skipped\n", n, tr, tr-tf-te, tf, te
+              if (n == 0 || tf+te > 0) exit 1
+            }' "$RUNNER_TEMP/build.log"
+          echo "Not run by upstream runAll (not skips of this build): NTEventLogAppender target is if=is-windows (needs the Windows event log); Syslog, Socket, DRFA, RFA, ERFA are standalone targets upstream leaves out of runAll."
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: log4j-jar
+          path: target/log4j-1.2.17.jar
+          if-no-files-found: error
