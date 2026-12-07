@@ -23,9 +23,12 @@ import java.io.ObjectOutputStream;
 import java.io.Serializable;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 
 import junit.framework.TestCase;
 
@@ -90,18 +93,41 @@ public class LoggingReceiverTest extends TestCase {
 
     /**
      * Blocks until the receiver closes the connection, or the wait times out.
+     *
+     * @return true if the receiver closed the connection, false on timeout
      */
-    private static void awaitConnectionClosed(Socket socket) throws IOException {
+    private static boolean awaitConnectionClosed(Socket socket) throws IOException {
         socket.setSoTimeout(WAIT_MILLIS);
         InputStream in = socket.getInputStream();
         try {
             while (in.read() != -1) {
                 // the receiver never sends data, keep draining until EOF
             }
+            return true;
         } catch (SocketTimeoutException e) {
             // connection left open, the assertions decide the outcome
+            return false;
         } catch (IOException e) {
             // connection reset by the receiver: it has been closed
+            return true;
+        }
+    }
+
+    /**
+     * Sends a payload the receiver is expected to refuse. The receiver may
+     * drop the connection before the whole payload was written, which shows
+     * up on this side as a broken pipe or connection reset.
+     */
+    private static void sendRejectedPayload(Socket socket, Object payload)
+        throws IOException {
+        try {
+            ObjectOutputStream oos =
+                new ObjectOutputStream(socket.getOutputStream());
+            oos.writeObject(payload);
+            oos.flush();
+        } catch (SocketException e) {
+            // connection dropped by the receiver mid-write, the assertions
+            // decide the outcome
         }
     }
 
@@ -116,10 +142,7 @@ public class LoggingReceiverTest extends TestCase {
 
         Socket socket = new Socket("localhost", port);
         try {
-            ObjectOutputStream oos =
-                new ObjectOutputStream(socket.getOutputStream());
-            oos.writeObject(new Gadget("exploit"));
-            oos.flush();
+            sendRejectedPayload(socket, new Gadget("exploit"));
             awaitConnectionClosed(socket);
         } finally {
             socket.close();
@@ -150,10 +173,7 @@ public class LoggingReceiverTest extends TestCase {
 
         Socket socket = new Socket("localhost", port);
         try {
-            ObjectOutputStream oos =
-                new ObjectOutputStream(socket.getOutputStream());
-            oos.writeObject(event);
-            oos.flush();
+            sendRejectedPayload(socket, event);
             awaitConnectionClosed(socket);
         } finally {
             socket.close();
@@ -194,6 +214,90 @@ public class LoggingReceiverTest extends TestCase {
         assertEquals(LoggingReceiverTest.class.getName(),
                      details.getCategoryName());
         assertNotNull(details.getThrowableStrRep());
+    }
+
+    /**
+     * CVE-2023-26464: a logging event whose MDC carries deeply nested
+     * HashSets, where every level holds both sets of the level below, costs
+     * O(2^depth) hashCode() calls to deserialize. The receiver must reject it
+     * and drop the connection instead of spinning forever.
+     */
+    public void testDeeplyNestedCollectionsAreRejected() throws Exception {
+        MyTableModel model = new MyTableModel();
+        int port = startReceiver(model);
+
+        Set root = new HashSet();
+        Set s1 = root;
+        Set s2 = new HashSet();
+        for (int i = 0; i < 100; i++) {
+            Set t1 = new HashSet();
+            Set t2 = new HashSet();
+            t1.add("foo");
+            s1.add(t1);
+            s1.add(t2);
+            s2.add(t1);
+            s2.add(t2);
+            s1 = t1;
+            s2 = t2;
+        }
+        Map properties = new HashMap();
+        properties.put("payload", root);
+        LoggingEvent event =
+            new LoggingEvent(Logger.class.getName(),
+                             Logger.getLogger(LoggingReceiverTest.class),
+                             System.currentTimeMillis(), Level.WARN,
+                             "carrying nested sets", "main", null, null, null,
+                             properties);
+
+        boolean closed;
+        Socket socket = new Socket("localhost", port);
+        try {
+            sendRejectedPayload(socket, event);
+            closed = awaitConnectionClosed(socket);
+        } finally {
+            socket.close();
+        }
+
+        assertTrue("chainsaw LoggingReceiver kept deserializing nested collections",
+                   closed);
+        assertEquals(0, model.getRowCount());
+    }
+
+    /**
+     * Many legitimate events carrying an MDC sent over a single connection
+     * must all be received: the collection budget applies per event.
+     */
+    public void testManyEventsWithMDCAreReceived() throws Exception {
+        MyTableModel model = new MyTableModel();
+        int port = startReceiver(model);
+        int eventCount = 64;
+
+        Socket socket = new Socket("localhost", port);
+        try {
+            ObjectOutputStream oos =
+                new ObjectOutputStream(socket.getOutputStream());
+            for (int i = 0; i < eventCount; i++) {
+                Map properties = new HashMap();
+                properties.put("index", String.valueOf(i));
+                oos.writeObject(
+                    new LoggingEvent(Logger.class.getName(),
+                                     Logger.getLogger(LoggingReceiverTest.class),
+                                     System.currentTimeMillis(), Level.WARN,
+                                     "event " + i, "main", null, null, null,
+                                     properties));
+            }
+            oos.flush();
+
+            long deadline = System.currentTimeMillis() + WAIT_MILLIS;
+            while (model.getRowCount() < eventCount
+                   && System.currentTimeMillis() < deadline) {
+                Thread.sleep(100);
+            }
+        } finally {
+            socket.close();
+        }
+
+        assertEquals(eventCount, model.getRowCount());
     }
 
     private static LoggingEvent newEvent(String message) {
